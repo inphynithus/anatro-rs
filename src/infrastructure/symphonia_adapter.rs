@@ -19,12 +19,32 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 /// Target sample rate for Chromaprint.
 const TARGET_SAMPLE_RATE: u32 = 11025;
 /// Mono channel.
 const TARGET_CHANNELS: u16 = 1;
+
+/// Convert container ticks relative to a packet into decoded frame indices.
+/// MKV timestamps often count milliseconds, even for high-rate PCM.
+fn packet_frames(
+    time_base: TimeBase,
+    rate: u32,
+    packet_pts: u64,
+    start_pts: u64,
+    end_pts: u64,
+    frames: usize,
+) -> std::ops::Range<usize> {
+    let frame = |pts: u64| {
+        let ticks = u128::from(pts.saturating_sub(packet_pts));
+        let samples = ticks * u128::from(time_base.numer) * u128::from(rate);
+        samples
+            .div_ceil(u128::from(time_base.denom))
+            .min(frames as u128) as usize
+    };
+    frame(start_pts)..frame(end_pts)
+}
 
 /// Adapter for Symphonia operations.
 #[derive(Debug, Default)]
@@ -175,13 +195,10 @@ impl SymphoniaAdapter {
                     let channels = spec.channels.count();
                     let frames = samples.len() / channels;
 
-                    for f in 0..frames {
-                        let frame_pts = packet_pts + f as u64;
-                        if frame_pts >= start_pts && frame_pts < end_pts {
-                            raw_samples
-                                .extend_from_slice(&samples[f * channels..(f + 1) * channels]);
-                        }
-                    }
+                    let range =
+                        packet_frames(time_base, spec.rate, packet_pts, start_pts, end_pts, frames);
+                    raw_samples
+                        .extend_from_slice(&samples[range.start * channels..range.end * channels]);
                 }
                 Err(SymphoniaError::DecodeError(err)) => {
                     warn!("Decode error: {}", err);
@@ -571,21 +588,17 @@ impl AudioExtractor for SymphoniaAdapter {
                         buf.copy_interleaved_ref(audio_buf);
                         let samples = buf.samples();
 
-                        let mut current_frame_pts = packet_pts;
-                        let mut i = 0;
-                        while i < samples.len() {
-                            if current_frame_pts >= end_pts {
-                                break;
-                            }
-
-                            let count = channels.min(samples.len() - i);
-                            if current_frame_pts >= start_pts {
-                                audio_samples.extend_from_slice(&samples[i..i + count]);
-                            }
-                            i += count;
-
-                            current_frame_pts += 1;
-                        }
+                        let range = packet_frames(
+                            time_base,
+                            spec.rate,
+                            packet_pts,
+                            start_pts,
+                            end_pts,
+                            samples.len() / channels,
+                        );
+                        audio_samples.extend_from_slice(
+                            &samples[range.start * channels..range.end * channels],
+                        );
                     }
                 }
                 Err(SymphoniaError::DecodeError(err)) => {
@@ -655,5 +668,22 @@ impl SampleExporter for SymphoniaAdapter {
 
         self.export_wav(&buffer, output)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_bounds_use_decoded_frames() {
+        let ms = TimeBase::new(1, 1000);
+        assert_eq!(packet_frames(ms, 96_000, 5, 6, 8, 4096), 96..288);
+        assert_eq!(packet_frames(ms, 44_100, 5, 6, 7, 512), 45..89);
+        assert_eq!(packet_frames(ms, 24_000, 5, 0, 200, 1024), 0..1024);
+        assert_eq!(
+            packet_frames(TimeBase::new(1, 48_000), 48_000, 5, 6, 8, 512),
+            1..3
+        );
     }
 }
