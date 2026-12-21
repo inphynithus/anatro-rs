@@ -2,7 +2,7 @@
 
 use crate::domain::kvfs::{KvFs, KvFsEntry, fnv1a_64_hex};
 use crate::domain::matcher::{CHROMAPRINT_HOP_SAMPLES, SlidingWindowMatcher, TICK_DURATION};
-use crate::domain::pipeline::{SearchSpace, SegmentedFingerprints, SourceMedia};
+use crate::domain::pipeline::{SearchSpace, SegmentedFingerprints, SelectedTrack, SourceMedia};
 use crate::domain::progressive::{Candidate, StartModel, locate};
 use crate::domain::result::{FileResult, ScanResults};
 use crate::domain::traits::{AudioExtractor, FineMatcher, FingerprintMatcher, TrackSelector};
@@ -13,7 +13,6 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc;
 
 // A reference outside the batch can share a filename with a target.
@@ -102,6 +101,15 @@ pub struct ScanOptions {
     pub threads: usize,
     pub preset: crate::domain::preset::Preset,
     pub track: Option<usize>,
+}
+
+/// A sample on the same fingerprint and PCM grids as the target episodes.
+struct ReferenceSample {
+    start_sec: f64,
+    fingerprint: Vec<u32>,
+    audio: Option<Vec<i16>>,
+    // Retain the full window only for a reference in the target batch.
+    segment: Option<SegmentedFingerprints>,
 }
 
 /// The main orchestrator for the scanning process.
@@ -322,6 +330,63 @@ impl Scanner {
         filtered
     }
 
+    fn prepare_reference(
+        &self,
+        track: &SelectedTrack,
+        space: SearchSpace,
+        options: &ScanOptions,
+        retain_segment: bool,
+    ) -> Result<Option<ReferenceSample>> {
+        let (name, timestamp) = match space {
+            SearchSpace::Intro(_) => ("intro", &options.sample_intro),
+            SearchSpace::Outro(_) => ("outro", &options.sample_outro),
+        };
+        let Some(timestamp) = timestamp else {
+            return Ok(None);
+        };
+        log::info!("Processing reference {name} starting at {timestamp}...");
+        let start_sec = self.extractor.hms_to_seconds(timestamp)?;
+        // Fingerprint the full window before slicing so the sample stays
+        // on the same grid as target episodes.
+        let segment = track
+            .clone()
+            .extract_segmented_audio(&self.extractor, space)?
+            .generate_segmented_fingerprints(&self.chromaprint)?;
+        let local_sec = start_sec - segment.offset_sec();
+        let fp_start = (local_sec / TICK_DURATION).round() as usize;
+        let ticks = (options.sample_size / TICK_DURATION).round() as usize;
+        let fp_end = fp_start
+            .saturating_add(ticks)
+            .min(segment.fingerprint().len());
+        if fp_start >= segment.fingerprint().len() {
+            return Err(match space {
+                SearchSpace::Intro(_) => anyhow::anyhow!(
+                    "sample_intro {:.3}s is outside the Intro search space (0..{:.1}s)",
+                    start_sec,
+                    segment.offset_sec() + segment.fingerprint().len() as f64 * TICK_DURATION
+                ),
+                SearchSpace::Outro(_) => anyhow::anyhow!(
+                    "sample_outro {:.3}s is outside the Outro search space ({:.1}s..end)",
+                    start_sec,
+                    segment.offset_sec()
+                ),
+            });
+        }
+        let samples = segment.buffer().samples();
+        let audio_start = (local_sec * 11025.0).round() as usize;
+        let audio_end = ((local_sec + options.sample_size) * 11025.0).round() as usize;
+        let audio_end = audio_end.min(samples.len());
+        log::debug!(
+            "Reference {name} successfully extracted: FP[{fp_start}..{fp_end}], audio[{audio_start}..{audio_end}]"
+        );
+        Ok(Some(ReferenceSample {
+            start_sec,
+            fingerprint: segment.fingerprint()[fp_start..fp_end].to_vec(),
+            audio: (audio_start < audio_end).then(|| samples[audio_start..audio_end].to_vec()),
+            segment: retain_segment.then_some(segment),
+        }))
+    }
+
     /// Executes the scan process on a list of files.
     pub fn run_scan(&self, files: Vec<PathBuf>, options: ScanOptions) -> Result<ScanResults> {
         // 1. Resolve Reference File
@@ -361,16 +426,15 @@ impl Scanner {
         let ref_source = SourceMedia::new(ref_path.clone());
         let ref_selected = ref_source.select_track(&self.extractor, global_track_index)?;
 
-        // 2. Extract Reference Fingerprints and Buffers
-        //
-        // Instead of independently extracting and resampling a 10-second clip (which
-        // produces a different sample grid than the targets), we extract the reference
-        // file's full segmented audio for each search space, fingerprint it, then
-        // slice the fingerprint and audio buffer at the position indicated by the user.
-        // This ensures the reference fingerprint is a direct slice of the same pipeline
-        // used for matching, guaranteeing self-scans produce exact matches.
-        // Retain full search windows only when a worker will scan this file.
+        // Resolve the track before starting workers so prompts stay on the caller.
         let reference_index = reference_index(&files, &ref_path);
+        let both = options.sample_intro.is_some() && options.sample_outro.is_some();
+        let jobs = files.len().max(if both { 2 } else { 1 });
+        let num_threads = options.threads.min(jobs);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()?;
+
         let mut intro_model = StartModel::new(options.preset.intro.search_bounds);
         let mut outro_model = StartModel::new(options.preset.outro.search_bounds);
         let ref_duration = if self.progressive {
@@ -381,126 +445,39 @@ impl Scanner {
         } else {
             None
         };
-        let mut prepared_intro = None;
-        let mut prepared_outro = None;
-        let mut intro_fp = None;
-        let mut intro_buf = None;
-        if let Some(ref intro_hms) = options.sample_intro {
-            log::info!("Processing reference intro starting at {}...", intro_hms);
-            let start_sec = self.extractor.hms_to_seconds(intro_hms)?;
-            if let Some(duration) = ref_duration {
-                intro_model.observe(start_sec / duration);
-            }
-
-            // Extract the reference file's segmented audio for the Intro search space,
-            // using the same pipeline that targets use.
-            let ref_segmented = ref_selected.clone().extract_segmented_audio(
-                &self.extractor,
+        let prepare_intro = || {
+            self.prepare_reference(
+                &ref_selected,
                 SearchSpace::Intro(options.preset.intro.search_bounds),
-            )?;
-            let ref_seg_fps = ref_segmented.generate_segmented_fingerprints(&self.chromaprint)?;
-
-            // Convert the user-supplied timestamp into an index within the segmented
-            // fingerprint array and a sample offset within the audio buffer.
-            let local_sec = start_sec - ref_seg_fps.offset_sec();
-            let fp_start = (local_sec / TICK_DURATION).round() as usize;
-            let sample_size_ticks = (options.sample_size / TICK_DURATION).round() as usize;
-            let fp_end = (fp_start + sample_size_ticks).min(ref_seg_fps.fingerprint().len());
-
-            if fp_start >= ref_seg_fps.fingerprint().len() {
-                return Err(anyhow::anyhow!(
-                    "sample_intro {:.3}s is outside the Intro search space (0..{:.1}s)",
-                    start_sec,
-                    ref_seg_fps.offset_sec()
-                        + ref_seg_fps.fingerprint().len() as f64 * TICK_DURATION
-                ));
-            }
-
-            intro_fp = Some(ref_seg_fps.fingerprint()[fp_start..fp_end].to_vec());
-
-            // Slice the corresponding audio samples.
-            let audio_start = (local_sec * 11025.0).round() as usize;
-            let audio_end = ((local_sec + options.sample_size) * 11025.0).round() as usize;
-            let audio_end = audio_end.min(ref_seg_fps.buffer().samples().len());
-            if audio_start < audio_end {
-                intro_buf = Some(Arc::new(
-                    ref_seg_fps.buffer().samples()[audio_start..audio_end].to_vec(),
-                ));
-            }
-
-            log::debug!(
-                "Reference intro successfully extracted: FP[{}..{}] ({} values), audio[{}..{}] ({} samples)",
-                fp_start,
-                fp_end,
-                fp_end - fp_start,
-                audio_start,
-                audio_end,
-                audio_end - audio_start
-            );
-            if reference_index.is_some() {
-                prepared_intro = Some(ref_seg_fps);
-            }
-        }
-
-        let mut outro_fp = None;
-        let mut outro_buf = None;
-        if let Some(ref outro_hms) = options.sample_outro {
-            log::info!("Processing reference outro starting at {}...", outro_hms);
-            let start_sec = self.extractor.hms_to_seconds(outro_hms)?;
-            if let Some(duration) = ref_duration {
-                outro_model.observe(start_sec / duration);
-            }
-
-            let ref_segmented = ref_selected.clone().extract_segmented_audio(
-                &self.extractor,
+                &options,
+                reference_index.is_some(),
+            )
+        };
+        let prepare_outro = || {
+            self.prepare_reference(
+                &ref_selected,
                 SearchSpace::Outro(options.preset.outro.search_bounds),
-            )?;
-            let ref_seg_fps = ref_segmented.generate_segmented_fingerprints(&self.chromaprint)?;
-
-            let local_sec = start_sec - ref_seg_fps.offset_sec();
-            let fp_start = (local_sec / TICK_DURATION).round() as usize;
-            let sample_size_ticks = (options.sample_size / TICK_DURATION).round() as usize;
-            let fp_end = (fp_start + sample_size_ticks).min(ref_seg_fps.fingerprint().len());
-
-            if fp_start >= ref_seg_fps.fingerprint().len() {
-                return Err(anyhow::anyhow!(
-                    "sample_outro {:.3}s is outside the Outro search space ({:.1}s..end)",
-                    start_sec,
-                    ref_seg_fps.offset_sec()
-                ));
+                &options,
+                reference_index.is_some(),
+            )
+        };
+        // Share the episode pool and preserve intro-first error reporting.
+        let (intro, outro) = if both && pool.current_num_threads() > 1 {
+            let (intro, outro) = pool.join(prepare_intro, prepare_outro);
+            (intro?, outro?)
+        } else {
+            (prepare_intro()?, prepare_outro()?)
+        };
+        if let Some(duration) = ref_duration {
+            if let Some(sample) = &intro {
+                intro_model.observe(sample.start_sec / duration);
             }
-
-            outro_fp = Some(ref_seg_fps.fingerprint()[fp_start..fp_end].to_vec());
-
-            let audio_start = (local_sec * 11025.0).round() as usize;
-            let audio_end = ((local_sec + options.sample_size) * 11025.0).round() as usize;
-            let audio_end = audio_end.min(ref_seg_fps.buffer().samples().len());
-            if audio_start < audio_end {
-                outro_buf = Some(Arc::new(
-                    ref_seg_fps.buffer().samples()[audio_start..audio_end].to_vec(),
-                ));
-            }
-
-            log::debug!(
-                "Reference outro successfully extracted: FP[{}..{}] ({} values), audio[{}..{}] ({} samples)",
-                fp_start,
-                fp_end,
-                fp_end - fp_start,
-                audio_start,
-                audio_end,
-                audio_end - audio_start
-            );
-            if reference_index.is_some() {
-                prepared_outro = Some(ref_seg_fps);
+            if let Some(sample) = &outro {
+                outro_model.observe(sample.start_sec / duration);
             }
         }
 
-        // 3. Setup Thread Pool & Progress
-        let num_threads = options.threads.min(files.len().max(1));
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .build()?;
-
+        // 3. Set up progress for episode workers.
         let multi_progress = indicatif::MultiProgress::new();
 
         let mut thread_bars = Vec::new();
@@ -539,12 +516,12 @@ impl Scanner {
             None
         };
 
-        let intro_dur = if intro_fp.is_some() {
+        let intro_dur = if intro.is_some() {
             options.preset.intro.intro_duration
         } else {
             0.0
         };
-        let outro_dur = if outro_fp.is_some() {
+        let outro_dur = if outro.is_some() {
             options.preset.outro.outro_duration
         } else {
             0.0
@@ -691,10 +668,12 @@ impl Scanner {
                         let segment = |space| -> Result<Cow<'_, SegmentedFingerprints>> {
                             if is_reference {
                                 let prepared = match space {
-                                    SearchSpace::Intro(_) => &prepared_intro,
-                                    SearchSpace::Outro(_) => &prepared_outro,
+                                    SearchSpace::Intro(_) => &intro,
+                                    SearchSpace::Outro(_) => &outro,
                                 };
-                                if let Some(fps) = prepared {
+                                if let Some(fps) =
+                                    prepared.as_ref().and_then(|s| s.segment.as_ref())
+                                {
                                     log::debug!("Reusing reference segment: {space:?}");
                                     return Ok(Cow::Borrowed(fps));
                                 }
@@ -707,10 +686,10 @@ impl Scanner {
                             ))
                         };
 
-                        if let Some(ref_fp) = intro_fp.as_ref().filter(|_| need_intro)
+                        if let Some(sample) = intro.as_ref().filter(|_| need_intro)
                             && let Some(hit) = locate(
                                 SearchSpace::Intro(options.preset.intro.search_bounds),
-                                ref_fp,
+                                &sample.fingerprint,
                                 duration.map(|d| (intro_model, d)),
                                 options.sample_size,
                                 segment,
@@ -718,7 +697,7 @@ impl Scanner {
                         {
                             let start_total = refine_start(
                                 &hit,
-                                intro_buf.as_ref().map(|b| b.as_slice()),
+                                sample.audio.as_deref(),
                                 &fine_matcher,
                                 &file_name,
                             );
@@ -732,10 +711,10 @@ impl Scanner {
                             });
                         }
 
-                        if let Some(ref_fp) = outro_fp.as_ref().filter(|_| need_outro)
+                        if let Some(sample) = outro.as_ref().filter(|_| need_outro)
                             && let Some(hit) = locate(
                                 SearchSpace::Outro(options.preset.outro.search_bounds),
-                                ref_fp,
+                                &sample.fingerprint,
                                 duration.map(|d| (outro_model, d)),
                                 options.sample_size,
                                 segment,
@@ -743,7 +722,7 @@ impl Scanner {
                         {
                             let start_total = refine_start(
                                 &hit,
-                                outro_buf.as_ref().map(|b| b.as_slice()),
+                                sample.audio.as_deref(),
                                 &fine_matcher,
                                 &file_name,
                             );

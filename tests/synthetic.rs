@@ -238,31 +238,38 @@ mod cli {
             "flac",
             48_000,
         )?;
-        let output = Command::new(env!("CARGO_BIN_EXE_anatro-rs"))
-            .env("XDG_CONFIG_HOME", root)
-            .env("HOME", root)
-            .env("APPDATA", root)
-            .env("RUST_LOG", "anatro_rs::domain::scanner=debug")
-            .args(["scan", "--target"])
-            .arg(root)
-            .args([
-                "--sample-reference",
-                "02.mkv",
-                "--sample-intro",
-                "4",
-                "--sample-outro",
-                "76",
-                "--offset",
-                "0.5",
-                "--track",
-                "0",
-                "--json",
-            ])
-            .output()?;
-        let log = String::from_utf8_lossy(&output.stderr);
-        ensure!(output.status.success(), "{log}");
-        assert_eq!(log.matches("Reusing reference segment").count(), 2);
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let scan = |threads: &str| -> Result<serde_json::Value> {
+            let output = Command::new(env!("CARGO_BIN_EXE_anatro-rs"))
+                .env("XDG_CONFIG_HOME", root)
+                .env("HOME", root)
+                .env("APPDATA", root)
+                .env("RUST_LOG", "anatro_rs::domain::scanner=debug")
+                .args(["scan", "--target"])
+                .arg(root)
+                .args([
+                    "--sample-reference",
+                    "02.mkv",
+                    "--sample-intro",
+                    "4",
+                    "--sample-outro",
+                    "76",
+                    "--offset",
+                    "0.5",
+                    "--track",
+                    "0",
+                    "--threads",
+                    threads,
+                    "--json",
+                ])
+                .output()?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            ensure!(output.status.success(), "{log}");
+            assert_eq!(log.matches("Reusing reference segment").count(), 2);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            Ok(report)
+        };
+        let report = scan("1")?;
+        assert_eq!(scan("2")?, report);
         let files = report["files"].as_array().context("missing files")?;
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["filename"], "01.mkv");
