@@ -61,6 +61,9 @@ pub enum Commands {
         /// Force re-scan and overwrite existing cached entries in KV-FS.
         #[arg(long = "force")]
         force: bool,
+        /// Search likely blocks first and try remaining blocks on a miss.
+        #[arg(long)]
+        progressive: bool,
         /// Enable progress bar.
         #[arg(short = 'p', long = "progress")]
         progress: bool,

@@ -55,6 +55,7 @@ pub fn main() -> Result<()> {
             offset,
             force,
             preset,
+            progressive,
             progress,
             threads,
             track,
@@ -108,7 +109,7 @@ pub fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let scanner = Scanner::new();
+            let scanner = Scanner::new().with_progressive_search(progressive);
             let preset_manager = PresetManager::load_or_create()?;
             let (preset_name, preset_config) = preset_manager.get_preset(preset.as_deref())?;
             log::info!("Using configuration preset: {}", preset_name);

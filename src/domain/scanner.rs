@@ -3,8 +3,9 @@
 use crate::domain::kvfs::{KvFs, KvFsEntry, fnv1a_64_hex};
 use crate::domain::matcher::{CHROMAPRINT_HOP_SAMPLES, SlidingWindowMatcher, TICK_DURATION};
 use crate::domain::pipeline::{SearchSpace, SegmentedFingerprints, SourceMedia};
+use crate::domain::progressive::{Candidate, StartModel, locate};
 use crate::domain::result::{FileResult, ScanResults};
-use crate::domain::traits::{FineMatcher, FingerprintMatcher, TrackSelector};
+use crate::domain::traits::{AudioExtractor, FineMatcher, FingerprintMatcher, TrackSelector};
 use crate::infrastructure::chromaprint::ChromaprintAdapter;
 use crate::infrastructure::cross_correlate_adapter::CrossCorrelationAdapter;
 use crate::infrastructure::symphonia_adapter::SymphoniaAdapter;
@@ -24,6 +25,68 @@ fn reference_index(files: &[PathBuf], reference: &Path) -> Option<usize> {
             .iter()
             .position(|path| path.canonicalize().is_ok_and(|p| p == canonical))
     })
+}
+
+// Refine only the selected candidate. Its segment offset is relative to the
+// episode even when the candidate came from a later search block.
+fn refine_start(
+    hit: &Candidate<'_>,
+    reference: Option<&[i16]>,
+    fine_matcher: &impl FineMatcher,
+    file_name: &str,
+) -> f64 {
+    let segmented_fps = &hit.segment;
+    let idx = hit.index;
+    let mut start_total = segmented_fps.offset_sec() + (idx as f64 * TICK_DURATION);
+
+    log::debug!(
+        "[{}] Coarse: idx={}, time={:.3}s",
+        file_name,
+        idx,
+        start_total
+    );
+
+    if let Some(ref_audio) = reference {
+        let target_audio = segmented_fps.buffer().samples();
+        let coarse_sample = idx * CHROMAPRINT_HOP_SAMPLES;
+        let window_start = coarse_sample.saturating_sub(5 * 11025);
+        let window_end = (coarse_sample + ref_audio.len() + 5 * 11025).min(target_audio.len());
+
+        log::debug!(
+            "[{}] Fine window: samples {}..{} ({:.3}s..{:.3}s), ref_len={}, target_len={}",
+            file_name,
+            window_start,
+            window_end,
+            segmented_fps.offset_sec() + window_start as f64 / 11025.0,
+            segmented_fps.offset_sec() + window_end as f64 / 11025.0,
+            ref_audio.len(),
+            target_audio.len()
+        );
+
+        if window_start < window_end {
+            match fine_matcher.find_fine_match(ref_audio, &target_audio[window_start..window_end]) {
+                Ok(Some(lag)) => {
+                    let fine_total = segmented_fps.offset_sec()
+                        + ((window_start as isize + lag) as f64 / 11025.0);
+                    log::debug!(
+                        "[{}] Fine: lag={}, time={:.6}s (correction={:.3}s)",
+                        file_name,
+                        lag,
+                        fine_total,
+                        fine_total - start_total
+                    );
+                    start_total = fine_total;
+                }
+                Ok(None) => {
+                    log::debug!("[{}] Fine matcher returned None, using coarse", file_name);
+                }
+                Err(e) => {
+                    log::debug!("[{}] Fine matcher error: {}, using coarse", file_name, e);
+                }
+            }
+        }
+    }
+    start_total
 }
 
 /// Options for the scan operation.
@@ -46,6 +109,7 @@ pub struct ScanOptions {
 pub struct Scanner {
     extractor: SymphoniaAdapter,
     chromaprint: ChromaprintAdapter,
+    progressive: bool,
 }
 
 impl Scanner {
@@ -54,7 +118,14 @@ impl Scanner {
         Self {
             extractor: SymphoniaAdapter::new(),
             chromaprint: ChromaprintAdapter::new(),
+            progressive: false,
         }
+    }
+
+    /// Enable block search with independent intro and outro priors per scan.
+    pub fn with_progressive_search(mut self, enabled: bool) -> Self {
+        self.progressive = enabled;
+        self
     }
 
     /// Executes a detailed debug scan on a specific file.
@@ -300,6 +371,16 @@ impl Scanner {
         // used for matching, guaranteeing self-scans produce exact matches.
         // Retain full search windows only when a worker will scan this file.
         let reference_index = reference_index(&files, &ref_path);
+        let mut intro_model = StartModel::new(options.preset.intro.search_bounds);
+        let mut outro_model = StartModel::new(options.preset.outro.search_bounds);
+        let ref_duration = if self.progressive {
+            Some(
+                self.extractor
+                    .get_duration(&ref_path, ref_selected.track_id())?,
+            )
+        } else {
+            None
+        };
         let mut prepared_intro = None;
         let mut prepared_outro = None;
         let mut intro_fp = None;
@@ -307,6 +388,9 @@ impl Scanner {
         if let Some(ref intro_hms) = options.sample_intro {
             log::info!("Processing reference intro starting at {}...", intro_hms);
             let start_sec = self.extractor.hms_to_seconds(intro_hms)?;
+            if let Some(duration) = ref_duration {
+                intro_model.observe(start_sec / duration);
+            }
 
             // Extract the reference file's segmented audio for the Intro search space,
             // using the same pipeline that targets use.
@@ -363,6 +447,9 @@ impl Scanner {
         if let Some(ref outro_hms) = options.sample_outro {
             log::info!("Processing reference outro starting at {}...", outro_hms);
             let start_sec = self.extractor.hms_to_seconds(outro_hms)?;
+            if let Some(duration) = ref_duration {
+                outro_model.observe(start_sec / duration);
+            }
 
             let ref_segmented = ref_selected.clone().extract_segmented_audio(
                 &self.extractor,
@@ -500,79 +587,104 @@ impl Scanner {
         };
 
         // 4. Parallel Processing
-        let results: Vec<FileResult> = pool.install(|| {
-            files
-                .into_par_iter()
-                .enumerate()
-                .map_with((tx, reader_kvfs), |(tx, reader_kvfs), (index, file)| {
-                    let file_name = file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
+        // Update only between fixed batches so Rayon scheduling and thread
+        // count cannot change the search order for a given episode.
+        let batch_size = if self.progressive {
+            8
+        } else {
+            files.len().max(1)
+        };
+        let mut results = Vec::with_capacity(files.len());
+        for batch in files.chunks(batch_size) {
+            let base = results.len();
+            let scan_one = |(index, file): (usize, &PathBuf)| {
+                let mut observations = [None; 2];
+                let file_name = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
 
-                    let hash = fnv1a_64_hex(&file_name);
-                    let mut cached_entry = None;
-                    if let Some(fs) = reader_kvfs {
-                        cached_entry = fs.read_entry(&hash);
-                    }
+                let hash = fnv1a_64_hex(&file_name);
+                let mut cached_entry = None;
+                if let Some(fs) = &reader_kvfs {
+                    cached_entry = fs.read_entry(&hash);
+                }
 
-                    let want_intro = options.sample_intro.is_some();
-                    let want_outro = options.sample_outro.is_some();
+                let want_intro = options.sample_intro.is_some();
+                let want_outro = options.sample_outro.is_some();
 
-                    let mut skip_intro = false;
-                    let mut skip_outro = false;
+                let mut skip_intro = false;
+                let mut skip_outro = false;
 
-                    if let Some(ref entry) = cached_entry {
-                        if want_intro {
-                            if entry.intro_start.is_some() {
-                                skip_intro = true;
-                                log::info!("[{}] Intro cached with valid timing, skipping intro matcher", file_name);
-                            } else if entry.intro_duration > 0.0 {
-                                log::info!("[{}] Intro cached as missing (-), re-scanning intro matcher", file_name);
-                            }
+                if let Some(ref entry) = cached_entry {
+                    if want_intro {
+                        if entry.intro_start.is_some() {
+                            skip_intro = true;
+                            log::info!(
+                                "[{}] Intro cached with valid timing, skipping intro matcher",
+                                file_name
+                            );
+                        } else if entry.intro_duration > 0.0 {
+                            log::info!(
+                                "[{}] Intro cached as missing (-), re-scanning intro matcher",
+                                file_name
+                            );
                         }
+                    }
 
-                        if want_outro {
-                            if entry.outro_start.is_some() {
-                                skip_outro = true;
-                                log::info!("[{}] Outro cached with valid timing, skipping outro matcher", file_name);
-                            } else if entry.outro_duration > 0.0 {
-                                log::info!("[{}] Outro cached as missing (-), re-scanning outro matcher", file_name);
-                            }
+                    if want_outro {
+                        if entry.outro_start.is_some() {
+                            skip_outro = true;
+                            log::info!(
+                                "[{}] Outro cached with valid timing, skipping outro matcher",
+                                file_name
+                            );
+                        } else if entry.outro_duration > 0.0 {
+                            log::info!(
+                                "[{}] Outro cached as missing (-), re-scanning outro matcher",
+                                file_name
+                            );
                         }
                     }
+                }
 
-                    let need_intro = want_intro && !skip_intro;
-                    let need_outro = want_outro && !skip_outro;
-                    let processing_needed = need_intro || need_outro;
+                let need_intro = want_intro && !skip_intro;
+                let need_outro = want_outro && !skip_outro;
+                let processing_needed = need_intro || need_outro;
 
-                    let mut file_res = FileResult {
-                        filename: file_name.clone(),
-                        intro_start: None,
-                        outro_start: None,
-                    };
+                let mut file_res = FileResult {
+                    filename: file_name.clone(),
+                    intro_start: None,
+                    outro_start: None,
+                };
 
-                    if let Some(ref entry) = cached_entry {
-                        file_res.intro_start = entry.intro_start;
-                        file_res.outro_start = entry.outro_start;
-                    }
+                if let Some(ref entry) = cached_entry {
+                    file_res.intro_start = entry.intro_start;
+                    file_res.outro_start = entry.outro_start;
+                }
 
-                    if processing_needed {
-                        let _ = tx.send(ScannerEvent::Started(file_name.clone()));
+                if processing_needed {
+                    let _ = tx.send(ScannerEvent::Started(file_name.clone()));
 
                     // Workers need their own adapters (ports)
                     let worker_extractor = SymphoniaAdapter::new();
                     let worker_chromaprint = ChromaprintAdapter::new();
-                    let matcher = SlidingWindowMatcher::new();
                     let fine_matcher = CrossCorrelationAdapter::new();
 
                     let mut process_file = || -> Result<()> {
-                        let is_reference = reference_index == Some(index);
+                        let is_reference = reference_index == Some(base + index);
                         let selected_track = if is_reference {
                             ref_selected.clone()
                         } else {
-                            SourceMedia::new(file.clone()).select_track(&worker_extractor, global_track_index)?
+                            SourceMedia::new(file.clone())
+                                .select_track(&worker_extractor, global_track_index)?
+                        };
+
+                        let duration = if self.progressive && !is_reference {
+                            Some(worker_extractor.get_duration(file, selected_track.track_id())?)
+                        } else {
+                            None
                         };
 
                         // Self-matches still use the normal matching and offset rules.
@@ -587,140 +699,59 @@ impl Scanner {
                                     return Ok(Cow::Borrowed(fps));
                                 }
                             }
-                            let audio = selected_track.clone().extract_segmented_audio(&worker_extractor, space)?;
-                            Ok(Cow::Owned(audio.generate_segmented_fingerprints(&worker_chromaprint)?))
+                            let audio = selected_track
+                                .clone()
+                                .extract_segmented_audio(&worker_extractor, space)?;
+                            Ok(Cow::Owned(
+                                audio.generate_segmented_fingerprints(&worker_chromaprint)?,
+                            ))
                         };
 
-                        if let Some(ref_fp) = intro_fp.as_ref().filter(|_| need_intro) {
-                            let segmented_fps = segment(SearchSpace::Intro(options.preset.intro.search_bounds))?;
-                            let threshold = (ref_fp.len() as u32 * 32) / 5;
-                            if let Some(idx) =
-                                matcher.find_match(ref_fp, segmented_fps.fingerprint(), threshold)
-                            {
-                                let mut start_total =
-                                    segmented_fps.offset_sec() + (idx as f64 * TICK_DURATION);
-
-                                log::debug!(
-                                    "[{}] Coarse: idx={}, time={:.3}s",
-                                    file_name, idx, start_total
-                                );
-
-                                if let Some(ref ref_audio) = intro_buf {
-                                    let target_audio = segmented_fps.buffer().samples();
-                                    let coarse_sample = idx * CHROMAPRINT_HOP_SAMPLES;
-                                    let window_start = coarse_sample.saturating_sub(5 * 11025);
-                                    let window_end = (coarse_sample + ref_audio.len() + 5 * 11025)
-                                        .min(target_audio.len());
-
-                                    log::debug!(
-                                        "[{}] Fine window: samples {}..{} ({:.3}s..{:.3}s), ref_len={}, target_len={}",
-                                        file_name,
-                                        window_start, window_end,
-                                        segmented_fps.offset_sec() + window_start as f64 / 11025.0,
-                                        segmented_fps.offset_sec() + window_end as f64 / 11025.0,
-                                        ref_audio.len(),
-                                        target_audio.len()
-                                    );
-
-                                    if window_start < window_end {
-                                        match fine_matcher.find_fine_match(
-                                            ref_audio,
-                                            &target_audio[window_start..window_end],
-                                        ) {
-                                            Ok(Some(lag)) => {
-                                                let fine_total = segmented_fps.offset_sec()
-                                                    + ((window_start as isize + lag) as f64
-                                                        / 11025.0);
-                                                log::debug!(
-                                                    "[{}] Fine: lag={}, time={:.6}s (correction={:.3}s)",
-                                                    file_name, lag, fine_total,
-                                                    fine_total - start_total
-                                                );
-                                                start_total = fine_total;
-                                            }
-                                            Ok(None) => {
-                                                log::debug!(
-                                                    "[{}] Fine matcher returned None, using coarse",
-                                                    file_name
-                                                );
-                                            }
-                                            Err(e) => {
-                                                log::debug!(
-                                                    "[{}] Fine matcher error: {}, using coarse",
-                                                    file_name, e
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                file_res.intro_start = Some(if start_total > 0.0 { start_total + options.offset + options.preset.intro.offset } else { start_total });
+                        if let Some(ref_fp) = intro_fp.as_ref().filter(|_| need_intro)
+                            && let Some(hit) = locate(
+                                SearchSpace::Intro(options.preset.intro.search_bounds),
+                                ref_fp,
+                                duration.map(|d| (intro_model, d)),
+                                options.sample_size,
+                                segment,
+                            )?
+                        {
+                            let start_total = refine_start(
+                                &hit,
+                                intro_buf.as_ref().map(|b| b.as_slice()),
+                                &fine_matcher,
+                                &file_name,
+                            );
+                            if hit.confident {
+                                observations[0] = duration.map(|d| start_total / d);
                             }
+                            file_res.intro_start = Some(if start_total > 0.0 {
+                                start_total + options.offset + options.preset.intro.offset
+                            } else {
+                                start_total
+                            });
                         }
 
-                        if let Some(ref_fp) = outro_fp.as_ref().filter(|_| need_outro) {
-                            let segmented_fps = segment(SearchSpace::Outro(options.preset.outro.search_bounds))?;
-                            let threshold = (ref_fp.len() as u32 * 32) / 5;
-                            if let Some(idx) =
-                                matcher.find_match(ref_fp, segmented_fps.fingerprint(), threshold)
-                            {
-                                let mut start_total =
-                                    segmented_fps.offset_sec() + (idx as f64 * TICK_DURATION);
-
-                                log::debug!(
-                                    "[{}] Outro Coarse: idx={}, time={:.3}s",
-                                    file_name, idx, start_total
-                                );
-
-                                if let Some(ref ref_audio) = outro_buf {
-                                    let target_audio = segmented_fps.buffer().samples();
-                                    let coarse_sample = idx * CHROMAPRINT_HOP_SAMPLES;
-                                    let window_start = coarse_sample.saturating_sub(5 * 11025);
-                                    let window_end = (coarse_sample + ref_audio.len() + 5 * 11025)
-                                        .min(target_audio.len());
-
-                                    log::debug!(
-                                        "[{}] Outro Fine window: samples {}..{} ({:.3}s..{:.3}s), ref_len={}, target_len={}",
-                                        file_name,
-                                        window_start, window_end,
-                                        segmented_fps.offset_sec() + window_start as f64 / 11025.0,
-                                        segmented_fps.offset_sec() + window_end as f64 / 11025.0,
-                                        ref_audio.len(),
-                                        target_audio.len()
-                                    );
-
-                                    if window_start < window_end {
-                                        match fine_matcher.find_fine_match(
-                                            ref_audio,
-                                            &target_audio[window_start..window_end],
-                                        ) {
-                                            Ok(Some(lag)) => {
-                                                let fine_total = segmented_fps.offset_sec()
-                                                    + ((window_start as isize + lag) as f64
-                                                        / 11025.0);
-                                                log::debug!(
-                                                    "[{}] Outro Fine: lag={}, time={:.6}s (correction={:.3}s)",
-                                                    file_name, lag, fine_total,
-                                                    fine_total - start_total
-                                                );
-                                                start_total = fine_total;
-                                            }
-                                            Ok(None) => {
-                                                log::debug!(
-                                                    "[{}] Fine matcher returned None, using coarse",
-                                                    file_name
-                                                );
-                                            }
-                                            Err(e) => {
-                                                log::warn!(
-                                                    "[{}] Fine matcher error: {}, using coarse",
-                                                    file_name, e
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                file_res.outro_start = Some(start_total + options.offset + options.preset.outro.offset);
+                        if let Some(ref_fp) = outro_fp.as_ref().filter(|_| need_outro)
+                            && let Some(hit) = locate(
+                                SearchSpace::Outro(options.preset.outro.search_bounds),
+                                ref_fp,
+                                duration.map(|d| (outro_model, d)),
+                                options.sample_size,
+                                segment,
+                            )?
+                        {
+                            let start_total = refine_start(
+                                &hit,
+                                outro_buf.as_ref().map(|b| b.as_slice()),
+                                &fine_matcher,
+                                &file_name,
+                            );
+                            if hit.confident {
+                                observations[1] = duration.map(|d| start_total / d);
                             }
+                            file_res.outro_start =
+                                Some(start_total + options.offset + options.preset.outro.offset);
                         }
                         Ok(())
                     };
@@ -728,42 +759,63 @@ impl Scanner {
                     if let Err(e) = process_file() {
                         log::warn!("Error processing file {}: {}", file_name, e);
                     }
+                }
+
+                if !thread_bars.is_empty() {
+                    let thread_idx = rayon::current_thread_index().unwrap_or(usize::MAX);
+                    if thread_idx < thread_bars.len() {
+                        let spinner = &thread_bars[thread_idx];
+                        spinner.set_message(file_name.clone());
+                        spinner.tick();
                     }
+                }
 
-                    if !thread_bars.is_empty() {
-                        let thread_idx = rayon::current_thread_index().unwrap_or(usize::MAX);
-                        if thread_idx < thread_bars.len() {
-                            let spinner = &thread_bars[thread_idx];
-                            spinner.set_message(file_name.clone());
-                            spinner.tick();
-                        }
-                    }
+                if let Some(ref pb) = main_pb {
+                    pb.inc(1);
+                }
 
-                    if let Some(ref pb) = main_pb {
-                        pb.inc(1);
-                    }
+                let mut final_intro_dur = cached_entry
+                    .as_ref()
+                    .map(|c| c.intro_duration)
+                    .unwrap_or(0.0);
+                let mut final_outro_dur = cached_entry
+                    .as_ref()
+                    .map(|c| c.outro_duration)
+                    .unwrap_or(0.0);
 
-                    let mut final_intro_dur = cached_entry.as_ref().map(|c| c.intro_duration).unwrap_or(0.0);
-                    let mut final_outro_dur = cached_entry.as_ref().map(|c| c.outro_duration).unwrap_or(0.0);
+                if need_intro {
+                    final_intro_dur = intro_dur;
+                }
+                if need_outro {
+                    final_outro_dur = outro_dur;
+                }
 
-                    if need_intro { final_intro_dur = intro_dur; }
-                    if need_outro { final_outro_dur = outro_dur; }
+                let merged_entry = KvFsEntry {
+                    intro_start: file_res.intro_start,
+                    outro_start: file_res.outro_start,
+                    intro_duration: final_intro_dur,
+                    outro_duration: final_outro_dur,
+                };
 
-                    let merged_entry = KvFsEntry {
-                        intro_start: file_res.intro_start,
-                        outro_start: file_res.outro_start,
-                        intro_duration: final_intro_dur,
-                        outro_duration: final_outro_dur,
-                    };
+                if processing_needed {
+                    let _ = tx.send(ScannerEvent::Finished(file_name.clone(), merged_entry));
+                }
 
-                    if processing_needed {
-                        let _ = tx.send(ScannerEvent::Finished(file_name.clone(), merged_entry));
-                    }
-
-                    file_res
-                })
-                .collect()
-        });
+                (file_res, observations)
+            };
+            let completed: Vec<_> =
+                pool.install(|| batch.par_iter().enumerate().map(scan_one).collect());
+            for (result, [intro, outro]) in completed {
+                if let Some(position) = intro {
+                    intro_model.observe(position);
+                }
+                if let Some(position) = outro {
+                    outro_model.observe(position);
+                }
+                results.push(result);
+            }
+        }
+        drop(tx);
 
         if let Some(pb) = main_pb {
             pb.finish_with_message("Done");

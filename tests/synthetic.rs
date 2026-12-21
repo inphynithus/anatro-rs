@@ -94,6 +94,76 @@ mod cli {
 
     #[test]
     #[ignore = "requires FFmpeg, run with --release"]
+    fn progressive_search_crosses_boundaries_and_learns_between_batches() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        let targets = root.join("episodes");
+        fs::create_dir(&targets)?;
+        // The default intro range is 0..75 s. One sample straddles 25 s,
+        // and the last third becomes more likely after the first eight files.
+        let write = |path: &Path, start: Option<usize>| -> Result<()> {
+            let mut pcm = episode(77, start.map(|s| s * RATE), None);
+            pcm.resize(300 * RATE, 0);
+            encode(path, &pcm, "flac", 48_000)
+        };
+        let reference = root.join("ref.mkv");
+        write(&reference, Some(4))?;
+        write(&targets.join("00.mkv"), Some(22))?;
+        write(&targets.join("01.mkv"), Some(54))?;
+        for i in 2..=8 {
+            fs::hard_link(targets.join("01.mkv"), targets.join(format!("{i:02}.mkv")))?;
+        }
+        write(&targets.join("09.mkv"), None)?;
+        let scan = |threads: &str| -> Result<serde_json::Value> {
+            let result = Command::new(env!("CARGO_BIN_EXE_anatro-rs"))
+                .env("XDG_CONFIG_HOME", root)
+                .env("HOME", root)
+                .env("APPDATA", root)
+                .env(
+                    "RUST_LOG",
+                    "anatro_rs::domain::progressive=debug,anatro_rs::domain::scanner=warn",
+                )
+                .args(["scan", "--target"])
+                .arg(&targets)
+                .arg("--sample-reference")
+                .arg(&reference)
+                .args([
+                    "--sample-intro",
+                    "4",
+                    "--progressive",
+                    "--json",
+                    "--track",
+                    "0",
+                    "--threads",
+                    threads,
+                ])
+                .output()?;
+            let log = String::from_utf8_lossy(&result.stderr);
+            ensure!(result.status.success() && !log.contains("WARN"), "{log}");
+            // One boundary hit, seven third-block hits, a learned first hit
+            // and an exhaustive miss. No full-window retries are needed.
+            assert_eq!(
+                log.matches("Progressive search").count(),
+                1 + 7 * 3 + 1 + 3,
+                "{log}"
+            );
+            Ok(serde_json::from_slice(&result.stdout)?)
+        };
+        let report = scan("4")?;
+        assert_eq!(report, scan("1")?);
+        let files = report["files"].as_array().context("missing results")?;
+        assert_eq!(files.len(), 10);
+        for (i, file) in files.iter().take(9).enumerate() {
+            let expected = if i == 0 { 22.0 } else { 54.0 };
+            let actual = file["intro_start"].as_f64().context("intro missed")?;
+            assert!((actual - expected).abs() < 0.01, "{file}");
+        }
+        assert!(files[9]["intro_start"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg, run with --release"]
     fn reuse_reference_in_batch() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let root = workspace.path();

@@ -55,8 +55,33 @@ prompts once and reuses the selected index for every episode.
 | `--offset <SECONDS>`        | `0.0`   | Shift match times, e.g. `--offset=-0.5`             |
 | `-t, --threads <N>`         | `4`     | Worker threads for parallel scanning                 |
 | `-p, --progress`            | off     | Show per-thread progress spinners                    |
+| `--progressive`             | off     | Search likely blocks first within the preset bounds  |
 | `--force`                   | off     | Skip cache reads and re-scan every file              |
 | `--json`                    | off     | Print JSON to stdout and skip cache reads and writes |
+
+#### Progressive search
+
+```sh
+anatro-rs scan --target episodes --sample-reference 01.mkv --sample-intro 00:53 --sample-outro 22:02 --progressive --json
+```
+
+Use this mode for a batch from one season. It divides each search range into
+thirds. The scanner reads an extra 5 seconds before each block and the sample
+length plus 5 seconds after it, clipped to the preset bounds. A miss advances
+to the next unvisited block. Short ranges and the reference use the full
+window. A block extraction error triggers a full-range retry.
+
+Intro and outro start positions have independent Dirichlet priors with one
+count per third. The reference contributes one observation. After each batch
+of eight files, strong new matches update the counts using episode-relative
+times before offsets. Counts reset on each scan. Cached results do not train
+the model. Use `--json` for comparisons or `--force` to replace cached results.
+
+The first fingerprint match with at most 10% differing bits triggers early
+refinement. Otherwise the best candidate within the usual 20% threshold
+is refined after all blocks have been checked. The default full scan is
+preferable for repeated cues, since a later block may have a better match.
+Additional seeks and overlapping audio can make misses slower.
 
 ### check
 

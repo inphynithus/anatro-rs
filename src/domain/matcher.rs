@@ -28,6 +28,19 @@ impl SlidingWindowMatcher {
 
 impl FingerprintMatcher for SlidingWindowMatcher {
     fn find_match(&self, reference: &[u32], target: &[u32], threshold: u32) -> Option<usize> {
+        self.best_match(reference, target, threshold)
+            .map(|(index, _)| index)
+    }
+}
+
+impl SlidingWindowMatcher {
+    /// Return the best position and its total Hamming distance.
+    pub(super) fn best_match(
+        &self,
+        reference: &[u32],
+        target: &[u32],
+        threshold: u32,
+    ) -> Option<(usize, u32)> {
         if reference.is_empty() || target.is_empty() || reference.len() > target.len() {
             debug!(
                 "Invalid lengths: ref {}, target {}",
@@ -63,7 +76,7 @@ impl FingerprintMatcher for SlidingWindowMatcher {
                 idx, min_error, threshold
             );
             if min_error <= threshold {
-                return Some(idx);
+                return Some((idx, min_error));
             } else {
                 debug!(
                     "Match rejected. Minimum error {} exceeds threshold {}.",
