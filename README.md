@@ -159,6 +159,45 @@ before the command. A trailing `--log` without a level enables `info`.
 The `RUST_LOG` environment variable takes precedence and accepts the standard `env_logger`
 filter syntax for fine-grained control (e.g. `RUST_LOG=anatro_rs=debug,symphonia=warn`).
 
+## Comparing fingerprint implementations
+
+`cargo test --test synthetic` checks the active fingerprint adapter against
+108 raw words captured from libchromaprint 1.6.2 on 16 seconds of deterministic
+mono PCM at 11,025 Hz. A mismatch reports length, changed words and flipped
+bits at corresponding positions. Keep the [native reference](tests/fixtures/chromaprint-1.6.2.json)
+fixed when switching implementations. If the adapter type changes, update the
+constructor in [the test](tests/synthetic.rs) along with the scanner.
+
+For an end-to-end comparison, install FFmpeg with FLAC and AAC encoders and run
+the following command on each revision using the same FFmpeg build.
+
+```sh
+cargo test --release --test synthetic -- --include-ignored --nocapture
+```
+
+The test generates temporary 96-second episodes at 22.05, 24, 32, 44.1, 48 and 96 kHz,
+runs `scan --json` with an external reference and measures timing error against the original sample
+positions. It checks missing segments separately. This catches false positives
+and measures the final result after cross-correlation, which can mask changes
+in the raw fingerprints.
+
+| Scenario | Expected result | Native error in ms (intro / outro) |
+| --- | --- | --- |
+| MKV/FLAC, fractional shifts | Both segments | 0 / 0 |
+| MP4/AAC at 22.05 kHz, same shifts | Both segments | +46.440 / +46.803 |
+| MP4/AAC at 24 kHz, same shifts | Both segments | +42.630 / +42.340 |
+| MP4/AAC at 32 kHz, same shifts | Both segments | +32.018 / +32.345 |
+| MP4/AAC at 44.1 kHz, same shifts | Both segments | +23.220 / +23.492 |
+| MP4/AAC at 48 kHz, same shifts | Both segments | +21.315 / +21.624 |
+| MP4/AAC at 96 kHz, same shifts | Both segments | +10.703 / +10.993 |
+| Lower volume and added noise | Intro at 0 s only | 0 / — |
+| Outro at the start of its search window | Outro at 72 s only | — / 0 |
+| Unrelated music or silence | No matches in either file | — / — |
+
+These measurements used libchromaprint 1.6.2 and FFmpeg n9.1. Positive errors
+mean late detections. The test allows one PCM sample for FLAC and 50 ms for
+AAC to accommodate encoding and seeking differences.
+
 ## Audio resampling
 
 For a decoded rate of `R` Hz, the minimum number of sinc phases is

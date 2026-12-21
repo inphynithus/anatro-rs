@@ -1,0 +1,217 @@
+use anatro_rs::domain::audio::AudioBuffer;
+use anatro_rs::domain::traits::Fingerprinter;
+use anatro_rs::infrastructure::chromaprint::ChromaprintAdapter;
+use anyhow::Result;
+
+const RATE: usize = 11_025;
+
+// Integer-only synthesis keeps the PCM identical across platforms. Two voices
+// change notes independently to avoid the ambiguous matches of a steady tone.
+fn melody(mut seed: u32, seconds: usize) -> Vec<i16> {
+    let mut voices = [(0, 0); 2];
+    (0..RATE * seconds)
+        .map(|i| {
+            let mut sample = 0;
+            for (voice, (phase, hz)) in voices.iter_mut().enumerate() {
+                if i % (RATE / (3 + voice * 2)) == 0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *hz = 150 + (seed >> 16) as usize % 1600;
+                }
+                *phase = (*phase + *hz) % RATE;
+                sample += (2 * *phase as i32 - RATE as i32).abs() - RATE as i32 / 2;
+            }
+            sample as i16
+        })
+        .collect()
+}
+
+#[test]
+fn native_fingerprint_parity() -> Result<()> {
+    let audio = AudioBuffer::new(melody(11, 16), RATE as u32, 1);
+    let actual = ChromaprintAdapter::new().generate_fingerprint(&audio)?;
+    let native: Vec<u32> = serde_json::from_str(include_str!("fixtures/chromaprint-1.6.2.json"))?;
+    let errors: Vec<_> = native
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a ^ b).count_ones())
+        .collect();
+    let changed = errors.iter().filter(|&&n| n > 0).count();
+    let bits: u32 = errors.iter().sum();
+    assert!(
+        actual.len() == native.len() && changed == 0,
+        "expected {} ticks, got {}. {changed} differing ticks, {bits} flipped bits over {} aligned ticks",
+        native.len(),
+        actual.len(),
+        errors.len()
+    );
+    Ok(())
+}
+
+mod cli {
+    use super::*;
+    use anyhow::{Context, ensure};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    // Start positions are in input samples. Use the same themes over different
+    // backgrounds so a successful match cannot rely on adjacent material.
+    fn episode(seed: u32, intro: Option<usize>, outro: Option<usize>) -> Vec<i16> {
+        let mut pcm = melody(seed, 96);
+        for (start, theme) in [(intro, 11), (outro, 22)] {
+            if let Some(start) = start {
+                let samples = melody(theme, 16);
+                pcm[start..start + samples.len()].copy_from_slice(&samples);
+            }
+        }
+        pcm
+    }
+
+    fn encode(path: &Path, pcm: &[i16], codec: &str, rate: u32) -> Result<()> {
+        let raw = path.with_extension("pcm");
+        let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        fs::write(&raw, bytes)?;
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                &RATE.to_string(),
+                "-ac",
+                "1",
+                "-i",
+            ])
+            .arg(&raw)
+            .args(["-ar", &rate.to_string(), "-c:a", codec])
+            .arg(path)
+            .status()
+            .context("install FFmpeg to run synthetic CLI tests")?;
+        ensure!(status.success(), "encoding {} failed", path.display());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg, run with --release"]
+    fn scan_synthetic_episodes() -> Result<()> {
+        for rate in [44_100, 48_000, 24_000, 22_050, 96_000, 32_000] {
+            println!("Source rate {rate} Hz");
+            scan_at_rate(rate).with_context(|| format!("scanning {rate} Hz episodes"))?;
+        }
+        Ok(())
+    }
+
+    fn scan_at_rate(rate: u32) -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        let targets = root.join("episodes");
+        fs::create_dir(&targets)?;
+        let reference = root.join("reference.mkv");
+        encode(
+            &reference,
+            &episode(1, Some(4 * RATE), Some(76 * RATE)),
+            "flac",
+            rate,
+        )?;
+
+        let early = 6 * RATE + 4100;
+        let late = 79 * RATE + 5200;
+        let cases = [
+            ("shifted.mkv", Some(early), Some(late)),
+            ("lossy.mp4", Some(early), Some(late)),
+            ("quiet-noisy.mkv", Some(0), None),
+            ("outro-only.mkv", None, Some(72 * RATE)),
+            ("unrelated.mkv", None, None),
+            ("silence.mkv", None, None),
+        ];
+        for (i, (name, intro, outro)) in cases.iter().copied().enumerate() {
+            let mut pcm = episode(100 + i as u32, intro, outro);
+            if name == "silence.mkv" {
+                pcm.fill(0);
+            }
+            if name == "quiet-noisy.mkv" {
+                let mut noise = 9_u32;
+                for x in &mut pcm {
+                    noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *x = *x / 3 + (noise >> 24) as i16 - 128;
+                }
+            }
+            encode(
+                &targets.join(name),
+                &pcm,
+                if name.ends_with(".mp4") {
+                    "aac"
+                } else {
+                    "flac"
+                },
+                rate,
+            )?;
+        }
+
+        let output = Command::new(env!("CARGO_BIN_EXE_anatro-rs"))
+            .env("XDG_CONFIG_HOME", root)
+            .env("HOME", root)
+            .env("APPDATA", root)
+            .env("RUST_LOG", "anatro_rs=warn")
+            .args(["scan", "--target"])
+            .arg(&targets)
+            .arg("--sample-reference")
+            .arg(reference)
+            .args([
+                "--sample-intro",
+                "4",
+                "--sample-outro",
+                "76",
+                "--track",
+                "0",
+                "--json",
+            ])
+            .output()?;
+        // The scanner can return null timings on per-file errors. Reject those
+        // warnings so that a decoding failure never passes as a negative case.
+        ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "scan failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let files = report["files"].as_array().context("missing files")?;
+        assert_eq!(files.len(), cases.len());
+        let mut failures = Vec::new();
+        for (name, intro, outro) in cases {
+            let file = files
+                .iter()
+                .find(|f| f["filename"] == name)
+                .with_context(|| format!("missing {name}"))?;
+            // Lossless matches should resolve to one PCM sample. Allow two
+            // AAC frames at 44.1 kHz (about 46 ms) for encoder priming and seeking.
+            let tolerance = if name.ends_with(".mp4") {
+                0.050
+            } else {
+                1.0 / RATE as f64
+            };
+            for (field, position) in [("intro_start", intro), ("outro_start", outro)] {
+                let actual = file.get(field).context("missing timing field")?;
+                let expected = position.map(|n| n as f64 / RATE as f64);
+                let ok = match expected {
+                    Some(t) => actual.as_f64().is_some_and(|v| (v - t).abs() <= tolerance),
+                    None => actual.is_null(),
+                };
+                let line = match (expected, actual.as_f64()) {
+                    (Some(t), Some(v)) => format!(
+                        "{name} {field}: {v:.6} s, error {:+.3} ms",
+                        (v - t) * 1000.0
+                    ),
+                    _ => format!("{name} {field}: expected {expected:?}, got {actual}"),
+                };
+                println!("{line}");
+                if !ok {
+                    failures.push(line);
+                }
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
+}
