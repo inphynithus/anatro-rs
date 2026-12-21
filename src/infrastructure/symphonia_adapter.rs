@@ -26,6 +26,29 @@ const TARGET_SAMPLE_RATE: u32 = 11025;
 /// Mono channel.
 const TARGET_CHANNELS: u16 = 1;
 
+/// For a reduced output/input ratio p/q, every output position lies on a
+/// grid of p phases. Any multiple of p lets Rubato select a sinc directly.
+fn sinc_phases(input_rate: u32) -> (SincInterpolationType, usize) {
+    const DEFAULT_PHASES: usize = 128;
+    // Bound table size at the budget already used for 24 and 48 kHz.
+    const MAX_PHASES: usize = 147;
+
+    let (mut gcd, mut remainder) = (TARGET_SAMPLE_RATE, input_rate);
+    while remainder != 0 {
+        (gcd, remainder) = (remainder, gcd % remainder);
+    }
+    let required = (TARGET_SAMPLE_RATE / gcd) as usize;
+    match required {
+        // Preserve the original table for integer downsampling, e.g. 44.1 kHz.
+        1 => (SincInterpolationType::Nearest, DEFAULT_PHASES),
+        2..=MAX_PHASES => {
+            let phases = MAX_PHASES / required * required;
+            (SincInterpolationType::Nearest, phases)
+        }
+        _ => (SincInterpolationType::Cubic, DEFAULT_PHASES),
+    }
+}
+
 /// Convert container ticks relative to a packet into decoded frame indices.
 /// MKV timestamps often count milliseconds, even for high-rate PCM.
 fn packet_frames(
@@ -225,12 +248,13 @@ impl SymphoniaAdapter {
 
         // Resample to 11025Hz
         let resampled_samples = if spec.rate != TARGET_SAMPLE_RATE {
+            let (interpolation, oversampling_factor) = sinc_phases(spec.rate);
             let params = SincInterpolationParameters {
                 sinc_len: 256,
                 f_cutoff: 0.95,
-                interpolation: SincInterpolationType::Cubic,
+                interpolation,
                 window: WindowFunction::BlackmanHarris2,
-                oversampling_factor: 128,
+                oversampling_factor,
             };
             let mut resampler = Async::<f32>::new_sinc(
                 TARGET_SAMPLE_RATE as f64 / spec.rate as f64,
@@ -685,5 +709,34 @@ mod tests {
             packet_frames(TimeBase::new(1, 48_000), 48_000, 5, 6, 8, 512),
             1..3
         );
+    }
+
+    #[test]
+    fn exact_phase_grids_cover_every_output_position() {
+        for (rate, expected) in [
+            (22_050, 128),
+            (44_100, 128),
+            (88_200, 128),
+            (24_000, 147),
+            (48_000, 147),
+            (96_000, 147),
+            (192_000, 147),
+            (18_375, 147),
+            (17_640, 145),
+        ] {
+            let (mode, phases) = sinc_phases(rate);
+            assert!(matches!(mode, SincInterpolationType::Nearest));
+            assert_eq!(phases, expected, "{rate} Hz");
+            assert_eq!((rate * phases as u32) % TARGET_SAMPLE_RATE, 0);
+        }
+    }
+
+    #[test]
+    fn large_phase_grids_use_cubic_interpolation() {
+        for rate in [8_000, 16_000, 32_000, 47_999] {
+            let (mode, phases) = sinc_phases(rate);
+            assert!(matches!(mode, SincInterpolationType::Cubic));
+            assert_eq!(phases, 128);
+        }
     }
 }

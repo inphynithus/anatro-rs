@@ -159,6 +159,19 @@ before the command. A trailing `--log` without a level enables `info`.
 The `RUST_LOG` environment variable takes precedence and accepts the standard `env_logger`
 filter syntax for fine-grained control (e.g. `RUST_LOG=anatro_rs=debug,symphonia=warn`).
 
+## Audio resampling
+
+For a decoded rate of `R` Hz, the minimum number of sinc phases is
+`p = 11025 / gcd(11025, R)`. Rubato can select a filtered sample directly
+when the table size is a multiple of `p`. Integer downsampling keeps the
+128-phase table. For `2 ≤ p ≤ 147`, the scanner uses the largest multiple
+of `p` up to 147. Larger grids fall back to cubic interpolation with 128
+phases, as tested at 32 kHz. Audio at 11,025 Hz bypasses resampling.
+
+For HE-AAC, check the decoded rate
+in the `sample-extract` log with `--log info`. It can differ from the rate
+reported by `ffprobe`.
+
 ## License
 
 See repository root for licensing information.
