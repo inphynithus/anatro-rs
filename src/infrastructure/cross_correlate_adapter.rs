@@ -2,7 +2,9 @@
 
 use crate::domain::DomainError;
 use crate::domain::traits::FineMatcher;
-use cross_correlate::{Correlate, CrossCorrelationMode};
+use cross_correlate::{Correlate, CrossCorrelate, CrossCorrelationMode};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Adapter for the `cross_correlate` crate.
 ///
@@ -17,31 +19,84 @@ impl CrossCorrelationAdapter {
     pub fn new() -> Self {
         Self
     }
+}
 
-    /// Applies a first-order IIR high-pass filter to remove DC offset and
-    /// low-frequency content that would otherwise dominate the correlation.
-    fn high_pass(data: &[f32]) -> Vec<f32> {
-        let alpha = 0.9;
-        let mut filtered = Vec::with_capacity(data.len());
-        let mut prev_in: f32 = 0.0;
-        let mut prev_out: f32 = 0.0;
-        for &s in data {
-            let out = alpha * (prev_out + s - prev_in);
-            filtered.push(out);
-            prev_in = s;
-            prev_out = out;
-        }
-        filtered
+// Full correlation uses exactly target.len() + reference.len() - 1 FFT points.
+// The usual 10 s sample yields a prime length (330749). Round up to the
+// smallest 2^a * 3^b so the FFT can use small radices instead.
+fn fft_len(required: usize) -> usize {
+    let mut best = required.next_power_of_two();
+    let mut factor = 3usize;
+    while factor < best {
+        let power = required.div_ceil(factor).next_power_of_two();
+        best = best.min(factor.saturating_mul(power));
+        factor = factor.saturating_mul(3);
     }
+    best
+}
 
-    /// Applies z-score normalization (mean=0, std=1) so that the
-    /// cross-correlation measures shape similarity independently of amplitude.
-    fn normalize(data: &[f32]) -> Vec<f32> {
+#[derive(Default)]
+struct Workspace {
+    reference: Vec<f32>,
+    target: Vec<f32>,
+    output: Vec<f32>,
+    plan: Option<Arc<dyn CrossCorrelate<f32> + Send + Sync>>,
+}
+
+thread_local! {
+    // Each Rayon worker keeps only its last plan and buffers until the scan pool exits.
+    static WORKSPACE: RefCell<Workspace> = RefCell::default();
+}
+
+impl Workspace {
+    fn preprocess(input: &[i16], data: &mut Vec<f32>) {
+        data.clear();
+        data.reserve(input.len());
+        let mut prev_in = 0.0;
+        let mut prev_out = 0.0;
+        for &sample in input {
+            let value = f32::from(sample);
+            let filtered = 0.9 * (prev_out + value - prev_in);
+            data.push(filtered);
+            prev_in = value;
+            prev_out = filtered;
+        }
+
         let len = data.len() as f32;
         let mean = data.iter().sum::<f32>() / len;
         let variance = data.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / len;
         let std_dev = variance.sqrt().max(1e-6);
-        data.iter().map(|&x| (x - mean) / std_dev).collect()
+        for x in data {
+            *x = (*x - mean) / std_dev;
+        }
+    }
+
+    fn correlate(&mut self, reference: &[i16], target: &[i16]) -> Result<&[f32], DomainError> {
+        let full = target.len() + reference.len() - 1;
+        let padded = fft_len(full);
+        Self::preprocess(reference, &mut self.reference);
+        Self::preprocess(target, &mut self.target);
+        // Pad only after normalization. Appending zeros to the target keeps
+        // the lag origin fixed, and the extra tail is outside the valid search.
+        self.target.resize(padded - reference.len() + 1, 0.0);
+        let plan = match &self.plan {
+            Some(plan) if self.output.len() == padded => plan,
+            _ => {
+                let plan = Correlate::create_real_f32(
+                    self.target.len(),
+                    reference.len(),
+                    CrossCorrelationMode::Full,
+                )
+                .map_err(|e| {
+                    DomainError::ExtractionError(format!("Correlation creation failed: {e:?}"))
+                })?;
+                self.output.resize(padded, 0.0);
+                self.plan.insert(plan)
+            }
+        };
+        plan.correlate(&mut self.output, &self.target, &self.reference)
+            .map_err(|e| DomainError::ExtractionError(format!("Correlation failed: {e:?}")))?;
+        Ok(&self.output[..full])
     }
 }
 
@@ -55,41 +110,71 @@ impl FineMatcher for CrossCorrelationAdapter {
             return Ok(None);
         }
 
-        // Convert i16 to f32 for processing
-        let src_raw: Vec<f32> = reference.iter().map(|&x| x as f32).collect();
-        let dst_raw: Vec<f32> = target.iter().map(|&x| x as f32).collect();
+        WORKSPACE.with_borrow_mut(|workspace| {
+            let corr = workspace.correlate(reference, target)?;
+            let mut max_val = f32::MIN;
+            let mut max_idx = 0;
+            for (i, &val) in corr.iter().enumerate() {
+                if val > max_val {
+                    max_val = val;
+                    max_idx = i;
+                }
+            }
+            Ok(Some(max_idx as isize - (reference.len() as isize - 1)))
+        })
+    }
+}
 
-        // Pre-process: high-pass filter removes DC/low-freq dominance,
-        // normalization makes the correlation energy-independent.
-        let src = Self::normalize(&Self::high_pass(&src_raw));
-        let dst = Self::normalize(&Self::high_pass(&dst_raw));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let mode = CrossCorrelationMode::Full;
+    #[test]
+    fn pads_the_default_window_and_keeps_smooth_lengths() {
+        assert_eq!(fft_len(220_500 + 110_250 - 1), 331_776);
+        assert_eq!(fft_len(331_776), 331_776);
+        assert_eq!(fft_len(1), 1);
+    }
 
-        // The crate's `correlate_managed(buffer, other)` matches `numpy.correlate(buffer, other)`.
-        // To find where a short reference (`src`) appears inside a longer target (`dst`),
-        // the target must be passed as `buffer` (first) and the reference as `other` (second).
-        let correlation = Correlate::create_real_f32(dst.len(), src.len(), mode).map_err(|e| {
-            DomainError::ExtractionError(format!("Correlation creation failed: {:?}", e))
-        })?;
-
-        let corr = correlation
-            .correlate_managed(&dst, &src)
-            .map_err(|e| DomainError::ExtractionError(format!("Correlation failed: {:?}", e)))?;
-
-        // Find the peak correlation index
-        let mut max_val = f32::MIN;
-        let mut max_idx = 0;
-        for (i, &val) in corr.iter().enumerate() {
-            if val > max_val {
-                max_val = val;
-                max_idx = i;
+    #[test]
+    fn full_correlation_matches_direct_sums_across_window_sizes() -> Result<(), DomainError> {
+        let mut workspace = Workspace::default();
+        let reference = [13, -2, 9, 5, 7, -7, 11, 1];
+        let target = [0, 1, 3, -7, 5, 4, 0, 12, -5, 4, 7, 20, -1, 3, -13];
+        for (n, m) in [(8, 15), (8, 14), (7, 15), (8, 4), (3, 9), (8, 15)] {
+            let mut src = Vec::new();
+            let mut dst = Vec::new();
+            Workspace::preprocess(&reference[..n], &mut src);
+            Workspace::preprocess(&target[..m], &mut dst);
+            let corr = workspace.correlate(&reference[..n], &target[..m])?;
+            assert_eq!(corr.len(), n + m - 1);
+            for (i, &actual) in corr.iter().enumerate() {
+                let lag = i as isize - (n as isize - 1);
+                let expected: f32 = src
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, s)| dst.get((lag + j as isize) as usize).map(|t| s * t))
+                    .sum();
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "{n}x{m}, lag {lag}: {actual} vs {expected}"
+                );
             }
         }
+        Ok(())
+    }
 
-        // In 'Full' mode with correlate_managed(target, reference), the lag that gives
-        // the position in `target` where `reference` starts is: peak - (reference.len() - 1)
-        let lag = max_idx as isize - (src.len() as isize - 1);
-        Ok(Some(lag))
+    #[test]
+    fn peak_lags_keep_their_sign_and_exclude_padding() -> Result<(), DomainError> {
+        let matcher = CrossCorrelationAdapter::new();
+        let short = [0, 0, 100, -100, 0, 0];
+        let long = [0, 0, 0, 0, 0, 100, -100, 0, 0];
+        assert_eq!(matcher.find_fine_match(&short, &long)?, Some(3));
+        assert_eq!(matcher.find_fine_match(&long, &short)?, Some(-3));
+        assert_eq!(matcher.find_fine_match(&short, &short)?, Some(0));
+        assert_eq!(matcher.find_fine_match(&[0; 6], &[0; 8])?, Some(-5));
+        assert_eq!(matcher.find_fine_match(&short, &[])?, None);
+        assert_eq!(matcher.find_fine_match(&[], &long)?, None);
+        Ok(())
     }
 }
