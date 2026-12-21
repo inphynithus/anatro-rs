@@ -20,9 +20,9 @@ use anatro_rs::cli::{Cli, Commands};
 use anatro_rs::domain::preset::PresetManager;
 use anatro_rs::domain::scanner::{ScanOptions, Scanner};
 #[cfg(feature = "dev")]
-use anatro_rs::domain::traits::TrackSelector;
-#[cfg(feature = "dev")]
 use anatro_rs::domain::traits::SampleExporter;
+#[cfg(feature = "dev")]
+use anatro_rs::domain::traits::TrackSelector;
 #[cfg(feature = "dev")]
 use anatro_rs::infrastructure::symphonia_adapter::SymphoniaAdapter;
 use anyhow::{Context, Result};
@@ -199,7 +199,7 @@ pub fn main() -> Result<()> {
             );
         }
         Commands::Check { file, json } => {
-            use anatro_rs::domain::kvfs::{fnv1a_64_hex, KvFs, KvFsEntry};
+            use anatro_rs::domain::kvfs::{KvFs, KvFsEntry, fnv1a_64_hex};
 
             /// JSON-serializable output for the `check` subcommand.
             /// The `cached` field is always present; `entry` is `null` when not found.
