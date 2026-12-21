@@ -2,7 +2,7 @@
 
 use crate::domain::kvfs::{KvFs, KvFsEntry, fnv1a_64_hex};
 use crate::domain::matcher::{CHROMAPRINT_HOP_SAMPLES, SlidingWindowMatcher, TICK_DURATION};
-use crate::domain::pipeline::{SearchSpace, SourceMedia};
+use crate::domain::pipeline::{SearchSpace, SegmentedFingerprints, SourceMedia};
 use crate::domain::result::{FileResult, ScanResults};
 use crate::domain::traits::{FineMatcher, FingerprintMatcher, TrackSelector};
 use crate::infrastructure::chromaprint::ChromaprintAdapter;
@@ -10,9 +10,21 @@ use crate::infrastructure::cross_correlate_adapter::CrossCorrelationAdapter;
 use crate::infrastructure::symphonia_adapter::SymphoniaAdapter;
 use anyhow::Result;
 use rayon::prelude::*;
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
+
+// A reference outside the batch can share a filename with a target.
+// Prefer the common exact path match before resolving aliases on disk.
+fn reference_index(files: &[PathBuf], reference: &Path) -> Option<usize> {
+    files.iter().position(|path| path == reference).or_else(|| {
+        let canonical = reference.canonicalize().ok()?;
+        files
+            .iter()
+            .position(|path| path.canonicalize().is_ok_and(|p| p == canonical))
+    })
+}
 
 /// Options for the scan operation.
 pub struct ScanOptions {
@@ -286,6 +298,10 @@ impl Scanner {
         // slice the fingerprint and audio buffer at the position indicated by the user.
         // This ensures the reference fingerprint is a direct slice of the same pipeline
         // used for matching, guaranteeing self-scans produce exact matches.
+        // Retain full search windows only when a worker will scan this file.
+        let reference_index = reference_index(&files, &ref_path);
+        let mut prepared_intro = None;
+        let mut prepared_outro = None;
         let mut intro_fp = None;
         let mut intro_buf = None;
         if let Some(ref intro_hms) = options.sample_intro {
@@ -337,6 +353,9 @@ impl Scanner {
                 audio_end,
                 audio_end - audio_start
             );
+            if reference_index.is_some() {
+                prepared_intro = Some(ref_seg_fps);
+            }
         }
 
         let mut outro_fp = None;
@@ -384,6 +403,9 @@ impl Scanner {
                 audio_end,
                 audio_end - audio_start
             );
+            if reference_index.is_some() {
+                prepared_outro = Some(ref_seg_fps);
+            }
         }
 
         // 3. Setup Thread Pool & Progress
@@ -481,7 +503,8 @@ impl Scanner {
         let results: Vec<FileResult> = pool.install(|| {
             files
                 .into_par_iter()
-                .map_with((tx, reader_kvfs), |(tx, reader_kvfs), file| {
+                .enumerate()
+                .map_with((tx, reader_kvfs), |(tx, reader_kvfs), (index, file)| {
                     let file_name = file
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -545,15 +568,31 @@ impl Scanner {
                     let fine_matcher = CrossCorrelationAdapter::new();
 
                     let mut process_file = || -> Result<()> {
-                        let source = SourceMedia::new(file.clone());
-                        let selected_track = source.select_track(&worker_extractor, global_track_index)?;
+                        let is_reference = reference_index == Some(index);
+                        let selected_track = if is_reference {
+                            ref_selected.clone()
+                        } else {
+                            SourceMedia::new(file.clone()).select_track(&worker_extractor, global_track_index)?
+                        };
+
+                        // Self-matches still use the normal matching and offset rules.
+                        let segment = |space| -> Result<Cow<'_, SegmentedFingerprints>> {
+                            if is_reference {
+                                let prepared = match space {
+                                    SearchSpace::Intro(_) => &prepared_intro,
+                                    SearchSpace::Outro(_) => &prepared_outro,
+                                };
+                                if let Some(fps) = prepared {
+                                    log::debug!("Reusing reference segment: {space:?}");
+                                    return Ok(Cow::Borrowed(fps));
+                                }
+                            }
+                            let audio = selected_track.clone().extract_segmented_audio(&worker_extractor, space)?;
+                            Ok(Cow::Owned(audio.generate_segmented_fingerprints(&worker_chromaprint)?))
+                        };
 
                         if let Some(ref_fp) = intro_fp.as_ref().filter(|_| need_intro) {
-                            let segmented_audio = selected_track
-                                .clone()
-                                .extract_segmented_audio(&worker_extractor, SearchSpace::Intro(options.preset.intro.search_bounds))?;
-                            let segmented_fps = segmented_audio
-                                .generate_segmented_fingerprints(&worker_chromaprint)?;
+                            let segmented_fps = segment(SearchSpace::Intro(options.preset.intro.search_bounds))?;
                             let threshold = (ref_fp.len() as u32 * 32) / 5;
                             if let Some(idx) =
                                 matcher.find_match(ref_fp, segmented_fps.fingerprint(), threshold)
@@ -619,10 +658,7 @@ impl Scanner {
                         }
 
                         if let Some(ref_fp) = outro_fp.as_ref().filter(|_| need_outro) {
-                            let segmented_audio = selected_track
-                                .extract_segmented_audio(&worker_extractor, SearchSpace::Outro(options.preset.outro.search_bounds))?;
-                            let segmented_fps = segmented_audio
-                                .generate_segmented_fingerprints(&worker_chromaprint)?;
+                            let segmented_fps = segment(SearchSpace::Outro(options.preset.outro.search_bounds))?;
                             let threshold = (ref_fp.len() as u32 * 32) / 5;
                             if let Some(idx) =
                                 matcher.find_match(ref_fp, segmented_fps.fingerprint(), threshold)
@@ -747,5 +783,29 @@ impl Scanner {
             outro_duration: outro_dur,
             files: results,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_paths_are_resolved_without_matching_external_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("episodes");
+        std::fs::create_dir(&dir)?;
+        let files = [dir.join("01.mkv"), dir.join("02.mkv")];
+        let external = root.path().join("02.mkv");
+        std::fs::File::create(&files[1])?;
+        std::fs::File::create(&external)?;
+
+        assert_eq!(reference_index(&files, &files[1]), Some(1));
+        assert_eq!(
+            reference_index(&files, &dir.join("../episodes/02.mkv")),
+            Some(1)
+        );
+        assert_eq!(reference_index(&files, &external), None);
+        Ok(())
     }
 }

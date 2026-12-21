@@ -94,6 +94,59 @@ mod cli {
 
     #[test]
     #[ignore = "requires FFmpeg, run with --release"]
+    fn reuse_reference_in_batch() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        encode(
+            &root.join("02.mkv"),
+            &episode(1, Some(4 * RATE), Some(76 * RATE)),
+            "flac",
+            48_000,
+        )?;
+        encode(
+            &root.join("01.mkv"),
+            &episode(2, None, None),
+            "flac",
+            48_000,
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_anatro-rs"))
+            .env("XDG_CONFIG_HOME", root)
+            .env("HOME", root)
+            .env("APPDATA", root)
+            .env("RUST_LOG", "anatro_rs::domain::scanner=debug")
+            .args(["scan", "--target"])
+            .arg(root)
+            .args([
+                "--sample-reference",
+                "02.mkv",
+                "--sample-intro",
+                "4",
+                "--sample-outro",
+                "76",
+                "--offset",
+                "0.5",
+                "--track",
+                "0",
+                "--json",
+            ])
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{log}");
+        assert_eq!(log.matches("Reusing reference segment").count(), 2);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let files = report["files"].as_array().context("missing files")?;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["filename"], "01.mkv");
+        assert!(files[0]["intro_start"].is_null());
+        assert!(files[0]["outro_start"].is_null());
+        assert_eq!(files[1]["filename"], "02.mkv");
+        assert_eq!(files[1]["intro_start"], 4.5);
+        assert_eq!(files[1]["outro_start"], 76.5);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg, run with --release"]
     fn scan_synthetic_episodes() -> Result<()> {
         for rate in [44_100, 48_000, 24_000, 22_050, 96_000, 32_000] {
             println!("Source rate {rate} Hz");
@@ -107,7 +160,8 @@ mod cli {
         let root = workspace.path();
         let targets = root.join("episodes");
         fs::create_dir(&targets)?;
-        let reference = root.join("reference.mkv");
+        // The external reference deliberately shares a basename with a target.
+        let reference = root.join("shifted.mkv");
         encode(
             &reference,
             &episode(1, Some(4 * RATE), Some(76 * RATE)),
