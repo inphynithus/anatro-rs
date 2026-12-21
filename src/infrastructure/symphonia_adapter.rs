@@ -1,14 +1,13 @@
 //! Symphonia adapter for audio extraction.
 
+mod mono;
+
 use crate::domain::DomainError;
 use crate::domain::audio::AudioBuffer;
 use crate::domain::traits::{AudioExtractor, SampleExporter, TrackSelector};
 use dialoguer::Select;
 use log::{debug, info, warn};
-use rubato::{
-    Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
-};
+use mono::MonoStream;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -25,29 +24,6 @@ use symphonia::core::units::{Time, TimeBase};
 const TARGET_SAMPLE_RATE: u32 = 11025;
 /// Mono channel.
 const TARGET_CHANNELS: u16 = 1;
-
-/// For a reduced output/input ratio p/q, every output position lies on a
-/// grid of p phases. Any multiple of p lets Rubato select a sinc directly.
-fn sinc_phases(input_rate: u32) -> (SincInterpolationType, usize) {
-    const DEFAULT_PHASES: usize = 128;
-    // Bound table size at the budget already used for 24 and 48 kHz.
-    const MAX_PHASES: usize = 147;
-
-    let (mut gcd, mut remainder) = (TARGET_SAMPLE_RATE, input_rate);
-    while remainder != 0 {
-        (gcd, remainder) = (remainder, gcd % remainder);
-    }
-    let required = (TARGET_SAMPLE_RATE / gcd) as usize;
-    match required {
-        // Preserve the original table for integer downsampling, e.g. 44.1 kHz.
-        1 => (SincInterpolationType::Nearest, DEFAULT_PHASES),
-        2..=MAX_PHASES => {
-            let phases = MAX_PHASES / required * required;
-            (SincInterpolationType::Nearest, phases)
-        }
-        _ => (SincInterpolationType::Cubic, DEFAULT_PHASES),
-    }
-}
 
 /// Convert container ticks relative to a packet into decoded frame indices.
 /// MKV timestamps often count milliseconds, even for high-rate PCM.
@@ -69,6 +45,10 @@ fn packet_frames(
     frame(start_pts)..frame(end_pts)
 }
 
+fn leading_frames(time_base: TimeBase, rate: u32, start_pts: u64, first_pts: u64) -> usize {
+    packet_frames(time_base, rate, start_pts, start_pts, first_pts, usize::MAX).end
+}
+
 /// Keep the requested origin when audio begins after the video. Without
 /// this silence a reference taken from time zero shifts relative to later seeks.
 fn pad_leading_gap<T: Default + Clone>(
@@ -78,18 +58,7 @@ fn pad_leading_gap<T: Default + Clone>(
     start_pts: u64,
     first_pts: u64,
 ) -> Result<(), DomainError> {
-    if first_pts <= start_pts {
-        return Ok(());
-    }
-    let frames = packet_frames(
-        time_base,
-        spec.rate,
-        start_pts,
-        start_pts,
-        first_pts,
-        usize::MAX,
-    )
-    .end;
+    let frames = leading_frames(time_base, spec.rate, start_pts, first_pts);
     let len = frames.checked_mul(spec.channels.count()).ok_or_else(|| {
         DomainError::ExtractionError("Audio delay exceeds the sample buffer limit".into())
     })?;
@@ -212,8 +181,7 @@ impl SymphoniaAdapter {
             )
             .map_err(|e| DomainError::ExtractionError(format!("Seek failed: {}", e)))?;
 
-        let mut raw_samples: Vec<f32> = Vec::new();
-        let mut actual_spec: Option<SignalSpec> = None;
+        let mut stream: Option<MonoStream> = None;
 
         loop {
             let packet = match format.next_packet() {
@@ -237,24 +205,23 @@ impl SymphoniaAdapter {
 
             match decoder.decode(&packet) {
                 Ok(audio_buf) => {
-                    if actual_spec.is_none() {
-                        let spec = *audio_buf.spec();
-                        pad_leading_gap(&mut raw_samples, time_base, spec, start_pts, packet_pts)?;
-                        actual_spec = Some(spec);
-                    }
-                    let spec = actual_spec.unwrap_or_else(|| *audio_buf.spec());
-                    let mut sample_buf =
-                        SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
-                    sample_buf.copy_interleaved_ref(audio_buf);
-                    let samples = sample_buf.samples();
-
-                    let channels = spec.channels.count();
-                    let frames = samples.len() / channels;
-
-                    let range =
-                        packet_frames(time_base, spec.rate, packet_pts, start_pts, end_pts, frames);
-                    raw_samples
-                        .extend_from_slice(&samples[range.start * channels..range.end * channels]);
+                    let spec = *audio_buf.spec();
+                    let mono = match &mut stream {
+                        Some(mono) => mono,
+                        None => {
+                            let gap = leading_frames(time_base, spec.rate, start_pts, packet_pts);
+                            stream.insert(MonoStream::new(spec.rate, gap)?)
+                        }
+                    };
+                    let range = packet_frames(
+                        time_base,
+                        spec.rate,
+                        packet_pts,
+                        start_pts,
+                        end_pts,
+                        audio_buf.frames(),
+                    );
+                    mono.push(audio_buf, range)?;
                 }
                 Err(SymphoniaError::DecodeError(err)) => {
                     warn!("Decode error: {}", err);
@@ -264,67 +231,11 @@ impl SymphoniaAdapter {
             }
         }
 
-        let spec = actual_spec.ok_or_else(|| {
-            DomainError::ExtractionError("No frames decoded to determine spec".to_string())
+        let mono = stream.ok_or_else(|| {
+            DomainError::ExtractionError("No frames decoded to determine spec".into())
         })?;
-
-        // Downmix to Mono if necessary
-        let mono_samples: Vec<f32> = if spec.channels.count() > 1 {
-            let channels = spec.channels.count();
-            raw_samples
-                .chunks_exact(channels)
-                .map(|chunk| chunk.iter().sum::<f32>() / channels as f32)
-                .collect()
-        } else {
-            raw_samples
-        };
-
-        // Resample to 11025Hz
-        let resampled_samples = if spec.rate != TARGET_SAMPLE_RATE {
-            let (interpolation, oversampling_factor) = sinc_phases(spec.rate);
-            let params = SincInterpolationParameters {
-                sinc_len: 256,
-                f_cutoff: 0.95,
-                interpolation,
-                window: WindowFunction::BlackmanHarris2,
-                oversampling_factor,
-            };
-            let mut resampler = Async::<f32>::new_sinc(
-                TARGET_SAMPLE_RATE as f64 / spec.rate as f64,
-                1.0,
-                &params,
-                mono_samples.len(),
-                1,
-                FixedAsync::Input,
-            )
-            .map_err(|e| {
-                DomainError::ExtractionError(format!("Failed to create resampler: {}", e))
-            })?;
-
-            use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
-
-            let input_data = vec![mono_samples];
-            let input = SequentialSliceOfVecs::new(&input_data, 1, input_data[0].len())
-                .map_err(|e| DomainError::ExtractionError(e.to_string()))?;
-
-            let resampled = resampler
-                .process(&input, 0, None)
-                .map_err(|e| DomainError::ExtractionError(format!("Resampling failed: {}", e)))?;
-
-            // In rubato 2.0.0, process returns InterleavedOwned<T>
-            resampled.take_data()
-        } else {
-            mono_samples
-        };
-
-        // Convert to i16
-        let audio_samples: Vec<i16> = resampled_samples
-            .into_iter()
-            .map(|s: f32| (s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16)
-            .collect();
-
         Ok(AudioBuffer::new(
-            audio_samples,
+            mono.finish()?,
             TARGET_SAMPLE_RATE,
             TARGET_CHANNELS,
         ))
@@ -749,34 +660,5 @@ mod tests {
             packet_frames(TimeBase::new(1, 48_000), 48_000, 5, 6, 8, 512),
             1..3
         );
-    }
-
-    #[test]
-    fn exact_phase_grids_cover_every_output_position() {
-        for (rate, expected) in [
-            (22_050, 128),
-            (44_100, 128),
-            (88_200, 128),
-            (24_000, 147),
-            (48_000, 147),
-            (96_000, 147),
-            (192_000, 147),
-            (18_375, 147),
-            (17_640, 145),
-        ] {
-            let (mode, phases) = sinc_phases(rate);
-            assert!(matches!(mode, SincInterpolationType::Nearest));
-            assert_eq!(phases, expected, "{rate} Hz");
-            assert_eq!((rate * phases as u32) % TARGET_SAMPLE_RATE, 0);
-        }
-    }
-
-    #[test]
-    fn large_phase_grids_use_cubic_interpolation() {
-        for rate in [8_000, 16_000, 32_000, 47_999] {
-            let (mode, phases) = sinc_phases(rate);
-            assert!(matches!(mode, SincInterpolationType::Cubic));
-            assert_eq!(phases, 128);
-        }
     }
 }
