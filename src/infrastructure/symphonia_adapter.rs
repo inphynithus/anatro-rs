@@ -69,6 +69,37 @@ fn packet_frames(
     frame(start_pts)..frame(end_pts)
 }
 
+/// Keep the requested origin when audio begins after the video. Without
+/// this silence a reference taken from time zero shifts relative to later seeks.
+fn pad_leading_gap<T: Default + Clone>(
+    samples: &mut Vec<T>,
+    time_base: TimeBase,
+    spec: SignalSpec,
+    start_pts: u64,
+    first_pts: u64,
+) -> Result<(), DomainError> {
+    if first_pts <= start_pts {
+        return Ok(());
+    }
+    let frames = packet_frames(
+        time_base,
+        spec.rate,
+        start_pts,
+        start_pts,
+        first_pts,
+        usize::MAX,
+    )
+    .end;
+    let len = frames.checked_mul(spec.channels.count()).ok_or_else(|| {
+        DomainError::ExtractionError("Audio delay exceeds the sample buffer limit".into())
+    })?;
+    samples.try_reserve(len).map_err(|e| {
+        DomainError::ExtractionError(format!("Cannot allocate leading silence: {e}"))
+    })?;
+    samples.resize(len, T::default());
+    Ok(())
+}
+
 /// Adapter for Symphonia operations.
 #[derive(Debug, Default)]
 pub struct SymphoniaAdapter;
@@ -207,7 +238,9 @@ impl SymphoniaAdapter {
             match decoder.decode(&packet) {
                 Ok(audio_buf) => {
                     if actual_spec.is_none() {
-                        actual_spec = Some(*audio_buf.spec());
+                        let spec = *audio_buf.spec();
+                        pad_leading_gap(&mut raw_samples, time_base, spec, start_pts, packet_pts)?;
+                        actual_spec = Some(spec);
                     }
                     let spec = actual_spec.unwrap_or_else(|| *audio_buf.spec());
                     let mut sample_buf =
@@ -588,6 +621,13 @@ impl AudioExtractor for SymphoniaAdapter {
                 Ok(audio_buf) => {
                     if actual_spec.is_none() {
                         let spec = *audio_buf.spec();
+                        pad_leading_gap(
+                            &mut audio_samples,
+                            time_base,
+                            spec,
+                            start_pts,
+                            packet_pts,
+                        )?;
                         info!(
                             "Actual decoded spec: {} channels, {} Hz",
                             spec.channels.count(),

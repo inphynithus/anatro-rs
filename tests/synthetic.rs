@@ -94,6 +94,65 @@ mod cli {
 
     #[test]
     #[ignore = "requires FFmpeg, run with --release"]
+    fn delayed_audio_keeps_the_video_timeline_across_blocks() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        for (name, start) in [("reference", 4), ("target", 54)] {
+            let mut pcm = episode(1, Some(start * RATE), None);
+            pcm.resize(300 * RATE, 0);
+            let original = root.join(format!("{name}-audio.mkv"));
+            encode(&original, &pcm, "flac", 48_000)?;
+            // A video stream at zero gives the MKV a seekable first cluster
+            // before the first audio packet, just like the delayed source.
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=32x32:r=1:d=307",
+                ])
+                .args(["-itsoffset", "6.212", "-i"])
+                .arg(original)
+                .args(["-c:v", "ffv1", "-c:a", "copy"])
+                .arg(root.join(format!("{name}.mkv")))
+                .status()?;
+            ensure!(status.success(), "cannot create delayed audio");
+        }
+        for progressive in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_anatro-rs"));
+            cmd.env("XDG_CONFIG_HOME", root)
+                .env("HOME", root)
+                .env("APPDATA", root)
+                .args(["scan", "--file"])
+                .arg(root.join("target.mkv"))
+                .arg("--sample-reference")
+                .arg(root.join("reference.mkv"))
+                .args(["--sample-intro", "10.212", "--track", "0", "--json"]);
+            if progressive {
+                cmd.arg("--progressive");
+            }
+            let output = cmd.output()?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let t = report["files"][0]["intro_start"]
+                .as_f64()
+                .context("intro missing")?;
+            assert!(
+                (t - 60.212).abs() < 0.01,
+                "progressive={progressive}, got {t}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg, run with --release"]
     fn progressive_search_crosses_boundaries_and_learns_between_batches() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let root = workspace.path();
