@@ -135,8 +135,8 @@ $XDG_CONFIG_HOME/anatro-rs/presets.json   (Linux)
 
 A preset defines search bounds as fractions of the episode duration, segment
 durations and offsets in seconds. With multiple presets, use `--preset <NAME>`
-to select one explicitly. The current JSON parser sorts keys, so the default
-is the first name in lexicographic order.
+to select one explicitly. Without `--preset`, the default is the first preset
+as written in `presets.json`.
 
 ```json
 {

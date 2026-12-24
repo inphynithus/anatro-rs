@@ -80,14 +80,18 @@ impl PresetManager {
         let content = fs::read_to_string(&presets_path)
             .with_context(|| format!("Failed to read presets from {:?}", presets_path))?;
 
+        Self::parse(&content)
+    }
+
+    fn parse(content: &str) -> Result<Self> {
         // We use serde_json::from_str into a Map<String, Value> first to reliably extract the
         // "first" key parsed (thanks to `preserve_order` feature), then deserialize to the expected shape.
-        let raw_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&content)
+        let raw_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(content)
             .with_context(|| "Failed to parse presets.json as a JSON object")?;
 
         let first_key = raw_map.keys().next().cloned();
 
-        let config: PresetsConfig = serde_json::from_str(&content)
+        let config: PresetsConfig = serde_json::from_str(content)
             .with_context(|| "Failed to parse presets.json into PresetsConfig schema")?;
 
         if config.is_empty() {
@@ -118,7 +122,10 @@ impl PresetManager {
                 .first_key
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("No presets available in configuration"))?;
-            let preset = self.available_presets.get(key).unwrap(); // safe because first_key comes from the map
+            let preset = self
+                .available_presets
+                .get(key)
+                .context("Default preset missing")?;
             Ok((key.clone(), preset.clone()))
         }
     }
@@ -139,5 +146,30 @@ impl PresetManager {
         let mut config = HashMap::new();
         config.insert("anime_default".to_string(), default_preset);
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_follows_file_order_unless_overridden() -> Result<()> {
+        let manager = PresetManager::parse(
+            r#"{
+            "anime_default": {"intro":{"search_bounds":[0,0.25]},"outro":{"search_bounds":[0.75,1]}},
+            "anime_alternative": {"intro":{"search_bounds":[0,0.15]},"outro":{"search_bounds":[0.9,1]}}
+        }"#,
+        )?;
+        assert_eq!(manager.get_preset(None)?.1.intro.search_bounds, [0.0, 0.25]);
+        assert_eq!(
+            manager
+                .get_preset(Some("anime_alternative"))?
+                .1
+                .intro
+                .search_bounds,
+            [0.0, 0.15]
+        );
+        Ok(())
     }
 }
